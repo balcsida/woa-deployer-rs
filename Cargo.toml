@@ -1,0 +1,30 @@
+[package]
+name = "woa-deployer"
+version = "0.1.0"
+edition = "2024"
+description = "Native deployment tool for Windows on ARM devices that runs WOA-Project Deployment-Feed scripts"
+license = "MIT"
+
+[dependencies]
+regex-lite = "0.1"
+roxmltree = "0.21"
+serde_json = "1"
+miniz_oxide = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

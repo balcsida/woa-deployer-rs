@@ -1,0 +1,77 @@
+// Requires WimFile "WimFile" As "The Windows image (.wim) to deploy"
+// Requires Disk "Disk" As "The disk of the phone in mass storage mode"
+// Requires Double:14:16:25 "Size" As "Space in GB to give to Windows"
+
+// An example in the style of the phone scripts of the deployment feed:
+// make room next to the existing system, install Windows into it, and add
+// a boot entry. Try it with:
+//
+//   woa-deployer run examples\scripts\phone\Main.txt --simulate phone --offline
+//       --set Disk=3 --set WimFile=install.wim
+
+Main
+{
+	Locate();
+	MakeRoom();
+	Partition();
+	Install();
+	AddBootEntry();
+}
+
+Locate
+{
+	packages = "Packages";
+	esp = GetPartitionRoot("Disk={Disk}, Name='EFIESP'");
+}
+
+MakeRoom
+{
+	'Making room for Windows'
+	RemovePartitionSafe("Disk={Disk}, Name='Windows'");
+	RemovePartitionSafe("Disk={Disk}, Name='SYSTEM'");
+
+	if (GetDiskSize(Disk) < SizeFromString("{Size}GB"))
+	{
+		data = "Disk={Disk}, Name='Data'";
+		if (PartitionExists(data))
+		{
+			AllocateSpace(data, "{Size}GB");
+		}
+		else
+		{
+			Fail("There is no Data partition to take {Size}GB from");
+		}
+	}
+}
+
+Partition
+{
+	'Creating partitions'
+	system = CreateGptPartition(Disk, "Esp", "SYSTEM", "100MB");
+	windows = CreateGptPartition(Disk, "Basic", "Windows", "*");
+	systemRoot = GetPartitionRoot(system);
+	windowsRoot = GetPartitionRoot(windows);
+	Format(system, "Fat32", "SYSTEM");
+	Format(windows, "Ntfs", "Windows");
+}
+
+Install
+{
+	'Installing Windows'
+	ApplyWindowsImage(WimFilePath, WimFileIndex, windowsRoot);
+	MakeWindowsBootable(systemRoot, "{windowsRoot}\Windows");
+
+	'Adding drivers'
+	Unzip(GitHubLatestReleaseAsset("example", "drivers", "Drivers.*"), packages, "Drivers");
+	InjectDrivers(windowsRoot, "{packages}\Drivers");
+}
+
+AddBootEntry
+{
+	'Adding the boot entry'
+	entry = "7619dcca-fafe-11d9-b411-000476eba25f";
+	store = "{esp}\EFI\Microsoft\Boot\BCD";
+	BcdEditCreate(store, entry, "/d ""Windows on ARM"" /application BOOTAPP");
+	BcdEdit(store, "/set {{{entry}}} path \EFI\boot\BootShim.efi");
+	BcdEdit(store, "/default {{{entry}}}");
+}

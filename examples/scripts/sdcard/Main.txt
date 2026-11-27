@@ -1,0 +1,28 @@
+// Requires WimFile "WimFile" As "The Windows image (.wim) to deploy"
+// Requires Disk "Disk" As "The SD card to erase"
+
+// An example in the style of the single-board computer scripts of the
+// deployment feed: erase a card and install Windows on it. Try it with:
+//
+//   woa-deployer run examples\scripts\sdcard\Main.txt --simulate blank:64GB
+//       --set Disk=5 --set WimFile=install.wim
+
+Main
+{
+	'Preparing the card'
+	SetPartitionLayout(Disk, "GPT");
+	system = CreateGptPartition(Disk, "Basic", "SYSTEM", "100MB");
+	windows = CreateGptPartition(Disk, "Basic", "Windows");
+	systemRoot = GetPartitionRoot(system);
+	windowsRoot = GetPartitionRoot(windows);
+	Format(system, "Fat32", "SYSTEM");
+	Format(windows, "Ntfs", "Windows");
+
+	'Installing Windows'
+	ApplyWindowsImage(WimFilePath, WimFileIndex, windowsRoot);
+	MakeWindowsBootable(systemRoot, "{windowsRoot}\Windows");
+	// The system partition is created as a basic partition while files are
+	// copied to it, and marked as the EFI system partition at the end, as
+	// the feed's own scripts do.
+	SetGptType(system, "Esp");
+}
