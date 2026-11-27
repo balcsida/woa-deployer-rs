@@ -1,0 +1,34 @@
+// Requires WimFile "WimFile" As "A small test image"
+// Requires Disk "Disk" As "The virtual disk made by tests/real_disk.ps1"
+
+// Run for real, against a virtual disk, by tests/real_disk.ps1. It uses the
+// functions a device script uses, with a tiny image and a throwaway boot
+// store (given as --set Store=...) in place of the real ones.
+
+Main
+{
+	'Preparing the disk'
+	SetPartitionLayout(Disk, "GPT");
+	system = CreateGptPartition(Disk, "Basic", "SYSTEM", "100MB");
+	windows = CreateGptPartition(Disk, "Basic", "Windows");
+	systemRoot = GetPartitionRoot(system);
+	windowsRoot = GetPartitionRoot(windows);
+	Format(system, "Fat32", "SYSTEM");
+	Format(windows, "Ntfs", "Windows");
+	ApplyRpi3GptHack(Disk);
+
+	'Applying the image'
+	ApplyWindowsImage(WimFilePath, WimFileIndex, windowsRoot);
+	Copy("{windowsRoot}\marker.txt", "{systemRoot}\EFI\Boot\");
+
+	'Editing the boot store'
+	entry = "7619dcca-fafe-11d9-b411-000476eba25f";
+	BcdEditCreate(Store, entry, "/d ""Test entry"" /application BOOTAPP");
+	BcdEditCreate(Store, entry, "/d ""Created twice"" /application BOOTAPP");
+	BcdEdit(Store, "/set {{{entry}}} path \EFI\boot\BootShim.efi");
+	BcdEdit(Store, "/deletevalue {{{entry}}} nointegritychecks");
+
+	'Finishing'
+	SetGptType(system, "Esp");
+	Unmount(windows);
+}

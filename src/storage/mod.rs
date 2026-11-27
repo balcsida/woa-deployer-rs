@@ -163,6 +163,25 @@ impl FileSystem {
             FileSystem::Fat32 => "FAT32",
         }
     }
+
+    /// Whether this file system can carry `label`.
+    ///
+    /// Checked before formatting because Windows formats first and labels
+    /// second: with a label it cannot set, the volume ends up erased and the
+    /// operation reported as failed.
+    pub fn check_label(self, label: &str) -> Result<()> {
+        let (limit, forbidden) = match self {
+            FileSystem::Ntfs => (32, "\""),
+            FileSystem::Fat | FileSystem::Fat32 => (11, "\"*?.,;:/\\|+=<>[]"),
+        };
+        if label.chars().count() > limit {
+            return Err(Error::msg(format!("the label '{label}' is too long for {}: at most {limit} characters", self.name())));
+        }
+        if let Some(bad) = label.chars().find(|c| c.is_control() || forbidden.contains(*c)) {
+            return Err(Error::msg(format!("the label '{label}' contains {bad:?}, which {} does not allow", self.name())));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -328,6 +347,82 @@ impl FromStr for Descriptor {
     }
 }
 
+/// Partitions start on 1 MiB boundaries, as Windows places them.
+pub(crate) const ALIGNMENT: u64 = 1 << 20;
+
+/// Free regions between `usable_start` and `usable_end` as `(start, length)`,
+/// in ascending order, each starting on an aligned boundary.
+pub(crate) fn free_regions(partitions: &[Partition], usable_start: u64, usable_end: u64) -> Vec<(u64, u64)> {
+    let mut occupied: Vec<(u64, u64)> = partitions.iter().map(|p| (p.offset, p.offset + p.size.0)).collect();
+    occupied.sort_unstable();
+    let mut regions = Vec::new();
+    let mut cursor = usable_start;
+    for (start, end) in occupied.into_iter().chain([(usable_end, usable_end)]) {
+        let aligned = cursor.div_ceil(ALIGNMENT) * ALIGNMENT;
+        let limit = start.min(usable_end);
+        if limit > aligned {
+            regions.push((aligned, limit - aligned));
+        }
+        cursor = cursor.max(end);
+    }
+    regions
+}
+
+/// Where a new partition goes, as `(offset, length)`: the first free region
+/// that holds `size`, or all of the largest region when no size is given.
+/// Dry runs and real runs both place partitions with this, so a dry run shows
+/// the layout a real run produces.
+pub(crate) fn place(disk: u32, name: &str, regions: &[(u64, u64)], size: Option<ByteSize>, sector: u64) -> Result<(u64, u64)> {
+    let largest = regions.iter().map(|region| region.1).max().unwrap_or(0);
+    match size {
+        Some(size) => {
+            let length = size.0.div_ceil(sector) * sector;
+            let region = regions.iter().find(|region| region.1 >= length).ok_or_else(|| {
+                Error::msg(format!(
+                    "not enough free space on disk {disk} for a {size} partition: the largest free region is {}",
+                    ByteSize(largest)
+                ))
+            })?;
+            Ok((region.0, length))
+        }
+        None => {
+            let region = regions
+                .iter()
+                .max_by_key(|region| region.1)
+                .filter(|region| region.1 >= ALIGNMENT)
+                .ok_or_else(|| Error::msg(format!("there is no free space left on disk {disk} for partition '{name}'")))?;
+            Ok((region.0, region.1 / sector * sector))
+        }
+    }
+}
+
+/// Whether a sector is the boot sector of a FAT volume with 512-byte sectors.
+pub(crate) fn is_fat_boot_sector(sector: &[u8; 512]) -> bool {
+    let signed = sector[510] == 0x55 && sector[511] == 0xAA;
+    let bytes_per_sector = u16::from_le_bytes([sector[11], sector[12]]);
+    signed && bytes_per_sector == 512 && (&sector[82..87] == b"FAT32" || &sector[54..57] == b"FAT")
+}
+
+/// The first sector of a disk, changed so that firmware which cannot read a
+/// partition table sees the whole disk as one FAT volume (a "superfloppy").
+///
+/// The Raspberry Pi 3 boot firmware is such a reader. The FAT partition's
+/// BIOS parameter block (bytes 11 to 86 of its boot sector) is copied into
+/// the same place in sector 0, with the count of reserved sectors raised by
+/// the partition's starting sector, so that the file allocation tables are
+/// found where they really are. The partition table further on in the sector
+/// is left alone.
+pub(crate) fn superfloppy_sector(first: &[u8; 512], boot: &[u8; 512], start_sector: u64) -> Result<[u8; 512]> {
+    let reserved = u64::from(u16::from_le_bytes([boot[14], boot[15]])) + start_sector;
+    let reserved = u16::try_from(reserved).map_err(|_| {
+        Error::msg(format!("the FAT partition starts at sector {start_sector}, too far into the disk for the firmware to reach"))
+    })?;
+    let mut sector = *first;
+    sector[11..87].copy_from_slice(&boot[11..87]);
+    sector[14..16].copy_from_slice(&reserved.to_le_bytes());
+    Ok(sector)
+}
+
 /// Everything the deployment functions ask of the disks.
 ///
 /// Partitions are addressed by disk number and partition number.
@@ -361,6 +456,76 @@ pub trait Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_superfloppy_sector_points_at_the_fat_partition() {
+        let mut boot = [0u8; 512];
+        boot[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot[13] = 8; // sectors per cluster
+        boot[14..16].copy_from_slice(&32u16.to_le_bytes()); // reserved sectors
+        boot[82..90].copy_from_slice(b"FAT32   ");
+        boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert!(is_fat_boot_sector(&boot));
+
+        let mut protective = [0u8; 512];
+        protective[0..11].fill(0x11);
+        protective[440..512].fill(0xEE); // disk signature, partition table, boot signature
+        let patched = superfloppy_sector(&protective, &boot, 2048).unwrap();
+
+        assert_eq!(&patched[..11], &protective[..11], "the start of the sector is kept");
+        assert_eq!(&patched[87..], &protective[87..], "everything after the parameter block is kept");
+        assert_eq!(u16::from_le_bytes([patched[14], patched[15]]), 32 + 2048, "reserved sectors now span the gap");
+        assert_eq!((patched[13], &patched[82..87]), (8, &b"FAT32"[..]), "the rest of the block is copied");
+
+        // The reserved-sector count is 16 bits wide.
+        assert!(superfloppy_sector(&protective, &boot, 70_000).is_err());
+        assert!(!is_fat_boot_sector(&protective));
+        boot[82..87].copy_from_slice(b"NTFS ");
+        assert!(!is_fat_boot_sector(&boot));
+    }
+
+    #[test]
+    fn free_regions_and_placement() {
+        const MIB: u64 = 1 << 20;
+        let part = |offset: u64, size: u64| Partition {
+            number: 1,
+            name: String::new(),
+            type_guid: None,
+            offset,
+            size: ByteSize(size),
+            volume: None,
+        };
+        // 1 MiB..17 MiB taken, then a gap, then 100 MiB..200 MiB taken, then free to 1000 MiB.
+        let partitions = [part(100 * MIB, 100 * MIB), part(MIB, 16 * MIB)];
+        let regions = free_regions(&partitions, MIB, 1000 * MIB);
+        assert_eq!(regions, [(17 * MIB, 83 * MIB), (200 * MIB, 800 * MIB)]);
+
+        assert_eq!(place(1, "a", &regions, Some(ByteSize(50 * MIB)), 512).unwrap(), (17 * MIB, 50 * MIB));
+        assert_eq!(place(1, "a", &regions, Some(ByteSize(90 * MIB)), 512).unwrap(), (200 * MIB, 90 * MIB));
+        assert_eq!(place(1, "a", &regions, None, 512).unwrap(), (200 * MIB, 800 * MIB));
+        assert_eq!(place(1, "a", &regions, Some(ByteSize(1000)), 512).unwrap(), (17 * MIB, 1024), "sizes round up to whole sectors");
+        assert!(
+            place(1, "a", &regions, Some(ByteSize(900 * MIB)), 512).unwrap_err().to_string().contains("largest free region is 838.86 MB")
+        );
+        assert!(place(1, "a", &[], None, 512).is_err());
+
+        // A partition that does not end on a boundary pushes the next start up to one.
+        let ragged = [part(MIB, 100_000_256)];
+        assert_eq!(free_regions(&ragged, MIB, 500 * MIB)[0].0, 97 * MIB);
+    }
+
+    #[test]
+    fn labels_are_checked_against_the_file_system() {
+        assert!(FileSystem::Fat32.check_label("SYSTEM").is_ok());
+        assert!(FileSystem::Fat32.check_label("").is_ok());
+        assert!(FileSystem::Fat32.check_label("ELEVENCHARS").is_ok());
+        assert!(FileSystem::Fat32.check_label("TWELVE CHARS").unwrap_err().to_string().contains("at most 11"));
+        assert!(FileSystem::Fat32.check_label("A.B").unwrap_err().to_string().contains("'.'"));
+        assert!(FileSystem::Ntfs.check_label("A.B, with more room").is_ok());
+        assert!(FileSystem::Ntfs.check_label(&"x".repeat(33)).is_err());
+        assert!(FileSystem::Ntfs.check_label("say \"hi\"").is_err());
+    }
 
     #[test]
     fn guid_round_trip_and_known_types() {

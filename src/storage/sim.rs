@@ -6,11 +6,9 @@
 
 use crate::error::{Error, Result};
 use crate::size::ByteSize;
-use crate::storage::{Disk, FileSystem, GptType, Partition, PartitionStyle, Storage, Volume};
+use crate::storage::{ALIGNMENT, Disk, FileSystem, GptType, Partition, PartitionStyle, Storage, Volume, free_regions, place};
 
 const MIB: u64 = 1 << 20;
-/// Partitions start on 1 MiB boundaries, as Windows places them.
-const ALIGNMENT: u64 = MIB;
 /// Windows refuses to format FAT32 volumes larger than this.
 const FAT32_MAX: u64 = 32 << 30;
 
@@ -116,21 +114,10 @@ impl SimStorage {
     }
 }
 
-/// Free regions of a disk as `(start, length)`, in ascending order.
+/// Free regions of a simulated disk. The first and last MiB are left to the
+/// partition tables, which is close to what a real GPT disk reserves.
 fn gaps(disk: &Disk) -> Vec<(u64, u64)> {
-    let usable_end = disk.size.0.saturating_sub(MIB) / ALIGNMENT * ALIGNMENT;
-    let mut occupied: Vec<(u64, u64)> = disk.partitions.iter().map(|p| (p.offset, p.offset + p.size.0)).collect();
-    occupied.sort_unstable();
-    let mut gaps = Vec::new();
-    let mut cursor = MIB;
-    for (start, end) in occupied.into_iter().chain([(usable_end, usable_end)]) {
-        let aligned = cursor.div_ceil(ALIGNMENT) * ALIGNMENT;
-        if start > aligned {
-            gaps.push((aligned, start - aligned));
-        }
-        cursor = cursor.max(end);
-    }
-    gaps
+    free_regions(&disk.partitions, MIB, disk.size.0.saturating_sub(MIB) / ALIGNMENT * ALIGNMENT)
 }
 
 impl Storage for SimStorage {
@@ -143,29 +130,7 @@ impl Storage for SimStorage {
         if target.style != PartitionStyle::Gpt {
             return Err(Error::msg(format!("disk {disk} has a {} partition table, not GPT; set the layout first", target.style.name())));
         }
-        let sector = u64::from(target.sector_size);
-        let gaps = gaps(target);
-        let largest = gaps.iter().map(|gap| gap.1).max().unwrap_or(0);
-        let (offset, length) = match size {
-            Some(size) => {
-                let length = size.0.div_ceil(sector) * sector;
-                let gap = gaps.iter().find(|gap| gap.1 >= length).ok_or_else(|| {
-                    Error::msg(format!(
-                        "not enough free space on disk {disk} for a {size} partition: the largest free region is {}",
-                        ByteSize(largest)
-                    ))
-                })?;
-                (gap.0, length)
-            }
-            None => {
-                let gap = gaps
-                    .iter()
-                    .max_by_key(|gap| gap.1)
-                    .filter(|gap| gap.1 >= ALIGNMENT)
-                    .ok_or_else(|| Error::msg(format!("there is no free space left on disk {disk} for partition '{name}'")))?;
-                (gap.0, gap.1 / sector * sector)
-            }
-        };
+        let (offset, length) = place(disk, name, &gaps(target), size, u64::from(target.sector_size))?;
         let partition = Partition {
             number: target.partitions.iter().map(|p| p.number).max().unwrap_or(0) + 1,
             name: name.to_string(),
@@ -221,6 +186,7 @@ impl Storage for SimStorage {
     }
 
     fn format(&mut self, disk: u32, partition: u32, file_system: FileSystem, label: &str) -> Result<()> {
+        file_system.check_label(label)?;
         let target = self.partition_mut(disk, partition)?;
         if file_system == FileSystem::Fat32 && target.size.0 > FAT32_MAX {
             return Err(Error::msg(format!(
@@ -258,13 +224,16 @@ impl Storage for SimStorage {
         target.partitions.clear();
         target.style = style;
         if style == PartitionStyle::Gpt {
-            // Windows adds this partition whenever it initialises a GPT disk.
+            // Windows adds this partition when it converts a disk to GPT. Its
+            // place is as observed on Windows 10: from the first usable
+            // sector up to the 16 MiB mark.
+            const FIRST_USABLE: u64 = 34 * 512;
             target.partitions.push(Partition {
                 number: 1,
                 name: "Microsoft reserved partition".into(),
                 type_guid: Some(GptType::Reserved.guid()),
-                offset: MIB,
-                size: ByteSize(16 * MIB),
+                offset: FIRST_USABLE,
+                size: ByteSize(16 * MIB - FIRST_USABLE),
                 volume: None,
             });
         }
@@ -272,10 +241,17 @@ impl Storage for SimStorage {
     }
 
     fn apply_rpi3_gpt_hack(&mut self, disk: u32) -> Result<()> {
-        match self.disk_mut(disk)?.style {
-            PartitionStyle::Gpt => Ok(()),
-            other => Err(Error::msg(format!("disk {disk} has a {} partition table, not GPT", other.name()))),
+        let target = self.disk_mut(disk)?;
+        if target.style != PartitionStyle::Gpt {
+            return Err(Error::msg(format!("disk {disk} has a {} partition table, not GPT", target.style.name())));
         }
+        let has_fat = target.partitions.iter().filter_map(|p| p.volume.as_ref()).any(|volume| volume.file_system.starts_with("FAT"));
+        if !has_fat {
+            return Err(Error::msg(format!(
+                "disk {disk} has no FAT partition for the firmware to boot from; format the system partition first"
+            )));
+        }
+        Ok(())
     }
 }
 

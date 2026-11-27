@@ -30,6 +30,7 @@ Usage:
       --simulate PROFILE   Dry run against a made-up disk: phone, blank or blank:<size>
       --feed DIR           Feed folder used to look up a device name
   woa-deployer check [script | folder]...        Check scripts without running them
+      --set NAME=VALUE     Treat NAME as a variable the script is given
   woa-deployer feed update [--feed DIR] [--ref BRANCH]
                                                  Download the deployment feed
   woa-deployer feed list [--feed DIR]            List devices in the feed
@@ -279,6 +280,47 @@ fn describe_disk(disk: &Disk) -> String {
     format!("disk {} ({}, {}, {})", disk.number, disk.friendly_name, disk.size, tags.join(", "))
 }
 
+/// Says nothing: used while rehearsing.
+struct Quiet;
+
+impl Reporter for Quiet {
+    fn echo(&mut self, _: &str) {}
+    fn step(&mut self, _: &str) {}
+    fn warn(&mut self, _: &str) {}
+    fn progress(&mut self, _: Option<f64>) {}
+    fn document(&mut self, _: &str, _: &str) {}
+}
+
+/// A network that must not be reached: rehearsals are offline.
+struct NoNetwork;
+
+impl Net for NoNetwork {
+    fn get(&mut self, url: &str) -> Result<Vec<u8>, Error> {
+        Err(Error::msg(format!("{url} was requested during an offline rehearsal")))
+    }
+
+    fn download(&mut self, url: &str, _: &Path, _: crate::net::Progress) -> Result<(), Error> {
+        Err(Error::msg(format!("{url} was requested during an offline rehearsal")))
+    }
+}
+
+/// Run the script against a copy of the current disk layout, offline and
+/// without starting any tool, so that a script which is bound to fail (no
+/// such partition, not enough space, the wrong disk) fails before anything
+/// real has been done.
+fn rehearse(script: &crate::script::ast::Script, variables: &interp::Variables, base_dir: &Path) -> Result<(), Error> {
+    let mut ctx = Context::new(
+        Mode::DryRun,
+        false,
+        base_dir.to_path_buf(),
+        Box::new(Quiet),
+        Box::new(SimStorage::new(list_disks(), drive_letters())),
+        Box::new(SystemShell),
+        Box::new(NoNetwork),
+    );
+    interp::run(script, variables.clone(), &mut Runner { ctx: &mut ctx }).map(|_| ())
+}
+
 fn run(args: &[String]) -> Outcome {
     let options = Options::parse(args, &["--execute", "--offline", "--yes"], &["--feed", "--simulate"])?;
     let [target] = options.positional.as_slice() else {
@@ -294,7 +336,9 @@ fn run(args: &[String]) -> Outcome {
     let script = parser::parse(&source.text).map_err(|e| failed(source.describe(&e)))?;
     let required = requirements::parse(&source.text).map_err(|e| failed(source.describe(&e)))?;
 
-    let diagnostics = check::check(&script, &required, &Builtins);
+    // Names given with --set count as defined, so a script can take extra inputs.
+    let given: Vec<String> = options.settings.iter().map(|(name, _)| name.clone()).collect();
+    let diagnostics = check::check(&script, &required, &given, &Builtins);
     for diagnostic in &diagnostics {
         let kind = if diagnostic.severity == Severity::Error { "error" } else { "warning" };
         eprintln!("{}: {kind}: {}", source.locate(diagnostic.pos), diagnostic.message);
@@ -311,8 +355,12 @@ fn run(args: &[String]) -> Outcome {
         .and_then(|value| value.to_int().ok())
         .and_then(|number| u32::try_from(number).ok());
 
+    let base_dir = script_path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base_dir = std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+
     let storage: Box<dyn Storage> = if execute {
-        Box::new(WinStorage)
+        // Only the disk the script was given can be changed.
+        Box::new(target_disk.map_or_else(WinStorage::read_only, WinStorage::for_disk))
     } else {
         let disks = match options.value("--simulate") {
             Some(profile) => vec![SimStorage::profile(profile, target_disk.unwrap_or(0))?],
@@ -332,8 +380,8 @@ fn run(args: &[String]) -> Outcome {
             let blocked: Vec<&str> = script.called_names().into_iter().filter(|name| DISK_CHANGING.contains(name)).collect();
             if !blocked.is_empty() {
                 return Err(failed(format!(
-                    "this version cannot change real disks yet, and the script calls {}.\n\
-                     Nothing was done. Run it without --execute to see what it would do.",
+                    "the script changes a disk ({}) but declares no '// Requires Disk', so there is no disk it may change.\n\
+                     Nothing was done.",
                     blocked.join(", ")
                 )));
             }
@@ -342,6 +390,16 @@ fn run(args: &[String]) -> Outcome {
         if privileged && !is_elevated() {
             return Err(failed("this script needs administrator rights to run for real; start it from an elevated prompt"));
         }
+        // A missing image would otherwise only be noticed after the disk has been repartitioned.
+        for requirement in required.iter().filter(|requirement| requirement.kind == Kind::WimFile) {
+            let path = variables.get(&format!("{}Path", requirement.key)).map(ToString::to_string).unwrap_or_default();
+            if !Path::new(&path).is_file() {
+                return Err(failed(format!("the image {path} does not exist. Nothing was done.")));
+            }
+        }
+        rehearse(&script, &variables, &base_dir).map_err(|error| {
+            failed(format!("{}\nThe script would fail at this point, so it was not started. Nothing was done.", source.describe(&error)))
+        })?;
     }
 
     println!("Script: {}", script_path.display());
@@ -368,8 +426,6 @@ fn run(args: &[String]) -> Outcome {
 
     let tally = Rc::new(Tally::default());
     let console = Console { tally: tally.clone(), interactive: std::io::stdout().is_terminal(), drawn: None };
-    let base_dir = script_path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let base_dir = std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     let mut ctx = Context::new(
         if execute { Mode::Execute } else { Mode::DryRun },
         !options.flag("--offline"),
@@ -427,7 +483,7 @@ fn scripts_in(path: &Path) -> Result<Vec<PathBuf>, Failure> {
 }
 
 /// Check one script; returns the number of errors.
-fn check_script(path: &Path) -> usize {
+fn check_script(path: &Path, given: &[String]) -> usize {
     let report = |location: String, kind: &str, message: String| println!("{location}: {kind}: {message}");
     let source = match Source::load(path) {
         Ok(source) => source,
@@ -444,7 +500,7 @@ fn check_script(path: &Path) -> usize {
             return 1;
         }
     };
-    let diagnostics = check::check(&script, &required, &Builtins);
+    let diagnostics = check::check(&script, &required, given, &Builtins);
     for diagnostic in &diagnostics {
         let kind = if diagnostic.severity == Severity::Error { "error" } else { "warning" };
         report(source.locate(diagnostic.pos), kind, diagnostic.message.clone());
@@ -475,7 +531,9 @@ fn check_command(args: &[String]) -> Outcome {
         }
         scripts.extend(found);
     }
-    let errors: usize = scripts.iter().map(|script| check_script(script)).sum();
+    // As with `run`, names given with --set count as variables the script receives.
+    let given: Vec<String> = options.settings.iter().map(|(name, _)| name.clone()).collect();
+    let errors: usize = scripts.iter().map(|script| check_script(script, &given)).sum();
     println!("\n{} script(s) checked, {errors} error(s).", scripts.len());
     Ok(if errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

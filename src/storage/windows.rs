@@ -1,8 +1,9 @@
 //! Real disks, read through Win32 device I/O controls.
 //!
 //! Reading the layout needs no special rights: every query here works on a
-//! handle opened without read or write access. Changing real disks is not
-//! implemented yet, so every mutating operation reports that and stops.
+//! handle opened without read or write access. Changes are in [`modify`].
+
+mod modify;
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -67,7 +68,7 @@ fn ioctl(handle: &Handle, code: u32, input: &[u8], output: &mut [u64]) -> std::r
             code,
             if input.is_empty() { null() } else { input.as_ptr().cast::<c_void>() },
             input.len() as u32,
-            output.as_mut_ptr().cast::<c_void>(),
+            if output.is_empty() { null_mut() } else { output.as_mut_ptr().cast::<c_void>() },
             std::mem::size_of_val(output) as u32,
             &mut returned,
             null_mut(),
@@ -88,61 +89,26 @@ struct MountedVolume {
     volume: Volume,
 }
 
-fn volumes() -> Vec<MountedVolume> {
-    let mut found = Vec::new();
-    let mut name = [0u16; 512];
-    // SAFETY: `name` is writable for the length passed.
-    let search = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
-    if search == INVALID_HANDLE_VALUE {
-        return found;
-    }
-    loop {
-        if let Some(volume) = describe_volume(&from_wide(&name)) {
-            found.push(volume);
-        }
-        // SAFETY: `search` is a live search handle and `name` is writable.
-        if unsafe { FindNextVolumeW(search, name.as_mut_ptr(), name.len() as u32) } == 0 {
-            break;
-        }
-    }
-    // SAFETY: `search` came from FindFirstVolumeW and is closed exactly once.
-    unsafe { FindVolumeClose(search) };
-    found
-}
-
-/// `name` is a volume GUID path with a trailing backslash: `\\?\Volume{...}\`.
-fn describe_volume(name: &str) -> Option<MountedVolume> {
-    let device = open(name.trim_end_matches('\\'))?;
+/// The disk and partition a volume or drive is on, if it is on a disk.
+fn device_number(device: &Handle) -> Option<(u32, u32)> {
     let mut buffer = [0u64; 4];
-    ioctl(&device, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut buffer).ok()?;
+    ioctl(device, IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut buffer).ok()?;
     // SAFETY: the buffer is larger than and at least as aligned as STORAGE_DEVICE_NUMBER.
     let number = unsafe { buffer.as_ptr().cast::<STORAGE_DEVICE_NUMBER>().read() };
-    if number.DeviceType != FILE_DEVICE_DISK || number.PartitionNumber == 0 || number.PartitionNumber == u32::MAX {
-        return None;
-    }
+    let on_disk = number.DeviceType == FILE_DEVICE_DISK && number.PartitionNumber != 0 && number.PartitionNumber != u32::MAX;
+    on_disk.then_some((number.DeviceNumber, number.PartitionNumber))
+}
 
-    let name_w = wide(name);
-    let mut paths = [0u16; 1024];
-    let mut length = 0u32;
-    // SAFETY: all pointers refer to live buffers of the stated sizes.
-    let has_paths = unsafe { GetVolumePathNamesForVolumeNameW(name_w.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut length) } != 0;
-    let letter = has_paths
-        .then(|| {
-            paths[..(length as usize).min(paths.len())]
-                .split(|c| *c == 0)
-                .map(String::from_utf16_lossy)
-                .find(|path| path.len() == 3 && path.ends_with(":\\"))
-                .and_then(|path| path.chars().next())
-        })
-        .flatten()
-        .map(|letter| letter.to_ascii_uppercase());
-
+/// Label, file system and size of the volume at `root`, a path ending in a
+/// backslash. The label and file system are empty when it is not formatted.
+fn volume_details(root: &str) -> (String, String, u64) {
+    let root = wide(root);
     let mut label = [0u16; 262];
     let mut file_system = [0u16; 262];
     // SAFETY: all pointers refer to live buffers of the stated sizes; the rest are optional.
     let formatted = unsafe {
         GetVolumeInformationW(
-            name_w.as_ptr(),
+            root.as_ptr(),
             label.as_mut_ptr(),
             label.len() as u32,
             null_mut(),
@@ -154,18 +120,109 @@ fn describe_volume(name: &str) -> Option<MountedVolume> {
     } != 0;
     let mut total = 0u64;
     // SAFETY: `total` is a valid output location; the other outputs are optional.
-    unsafe { GetDiskFreeSpaceExW(name_w.as_ptr(), null_mut(), &mut total, null_mut()) };
+    unsafe { GetDiskFreeSpaceExW(root.as_ptr(), null_mut(), &mut total, null_mut()) };
+    if formatted { (from_wide(&label), from_wide(&file_system), total) } else { (String::new(), String::new(), total) }
+}
 
-    Some(MountedVolume {
-        disk: number.DeviceNumber,
-        partition: number.PartitionNumber,
-        volume: Volume {
-            label: if formatted { from_wide(&label) } else { String::new() },
-            file_system: if formatted { from_wide(&file_system) } else { String::new() },
-            size: ByteSize(total),
-            letter,
-        },
-    })
+/// Every volume name the mount manager knows: `\\?\Volume{...}\`.
+fn volume_names() -> Vec<String> {
+    let mut names = Vec::new();
+    let mut name = [0u16; 512];
+    // SAFETY: `name` is writable for the length passed.
+    let search = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if search == INVALID_HANDLE_VALUE {
+        return names;
+    }
+    loop {
+        names.push(from_wide(&name));
+        // SAFETY: `search` is a live search handle and `name` is writable.
+        if unsafe { FindNextVolumeW(search, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: `search` came from FindFirstVolumeW and is closed exactly once.
+    unsafe { FindVolumeClose(search) };
+    names
+}
+
+/// The drive letter a volume name is mounted on, if any.
+fn letter_of_volume(name: &str) -> Option<char> {
+    let name = wide(name);
+    let mut paths = [0u16; 1024];
+    let mut length = 0u32;
+    // SAFETY: all pointers refer to live buffers of the stated sizes.
+    if unsafe { GetVolumePathNamesForVolumeNameW(name.as_ptr(), paths.as_mut_ptr(), paths.len() as u32, &mut length) } == 0 {
+        return None;
+    }
+    paths[..(length as usize).min(paths.len())]
+        .split(|c| *c == 0)
+        .map(String::from_utf16_lossy)
+        .find(|path| path.len() == 3 && path.ends_with(":\\"))
+        .and_then(|path| path.chars().next())
+        .map(|letter| letter.to_ascii_uppercase())
+}
+
+fn volumes() -> Vec<MountedVolume> {
+    let mut found: Vec<MountedVolume> = Vec::new();
+    // First every volume the mount manager lists by name.
+    for name in volume_names() {
+        let Some((disk, partition)) = open(name.trim_end_matches('\\')).and_then(|device| device_number(&device)) else { continue };
+        let (label, file_system, size) = volume_details(&name);
+        found.push(MountedVolume {
+            disk,
+            partition,
+            volume: Volume { label, file_system, size: ByteSize(size), letter: letter_of_volume(&name) },
+        });
+    }
+    // Then every drive letter. A letter is the authority on where a volume is
+    // mounted, and reaches volumes the first pass may not have listed.
+    for letter in drive_letters() {
+        let Some((disk, partition)) = open(&format!(r"\\.\{letter}:")).and_then(|device| device_number(&device)) else { continue };
+        match found.iter_mut().find(|known| known.disk == disk && known.partition == partition) {
+            Some(known) => known.volume.letter = Some(letter),
+            None => {
+                let (label, file_system, size) = volume_details(&format!(r"{letter}:\"));
+                found.push(MountedVolume {
+                    disk,
+                    partition,
+                    volume: Volume { label, file_system, size: ByteSize(size), letter: Some(letter) },
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The mount manager's name for the volume on a partition, if it has one.
+fn volume_name(disk: u32, partition: u32) -> Option<String> {
+    volume_names()
+        .into_iter()
+        .find(|name| open(name.trim_end_matches('\\')).and_then(|device| device_number(&device)) == Some((disk, partition)))
+}
+
+/// A line for every volume and drive letter, saying where it is. For
+/// working out why a partition is not mounted where it is expected.
+pub fn volume_report() -> Vec<String> {
+    let mut lines = Vec::new();
+    for name in volume_names() {
+        let place = match open(name.trim_end_matches('\\')).map(|device| device_number(&device)) {
+            None => "cannot be opened".to_string(),
+            Some(None) => "not on a disk partition".to_string(),
+            Some(Some((disk, partition))) => format!("disk {disk} partition {partition}"),
+        };
+        let (label, file_system, _) = volume_details(&name);
+        let letter = letter_of_volume(&name).map_or("no letter".to_string(), |letter| format!("{letter}:"));
+        lines.push(format!("{name} -> {place}, {letter}, file system '{file_system}', label '{label}'"));
+    }
+    for letter in drive_letters() {
+        let place = match open(&format!(r"\\.\{letter}:")).map(|device| device_number(&device)) {
+            None => "cannot be opened".to_string(),
+            Some(None) => "not on a disk partition".to_string(),
+            Some(Some((disk, partition))) => format!("disk {disk} partition {partition}"),
+        };
+        lines.push(format!("{letter}: -> {place}"));
+    }
+    lines
 }
 
 /// Drive letters currently in use.
@@ -300,56 +357,121 @@ pub fn list_disks() -> Vec<Disk> {
     (0..MAX_DISKS).filter_map(|number| read_disk(number, &mounted, system_letter)).collect()
 }
 
-/// The machine's real disks. Read-only for now.
+/// The machine's real disks.
+///
+/// Every disk can be read. At most one, named when the value is created, can
+/// be changed: a script cannot reach any other disk, whatever numbers it
+/// passes to its functions.
 #[derive(Default)]
-pub struct WinStorage;
+pub struct WinStorage {
+    target: Option<u32>,
+}
 
-fn unsupported<T>(what: &str) -> Result<T> {
-    Err(Error::NotImplemented(format!("{what} on a real disk")))
+impl WinStorage {
+    /// Reads any disk and changes none.
+    pub fn read_only() -> WinStorage {
+        WinStorage { target: None }
+    }
+
+    /// Reads any disk and may change `target`.
+    pub fn for_disk(target: u32) -> WinStorage {
+        WinStorage { target: Some(target) }
+    }
+
+    /// The disk, provided it is the one this value may change. The disk that
+    /// holds the running Windows is refused even if it was named.
+    fn writable(&self, number: u32) -> Result<Disk> {
+        if self.target != Some(number) {
+            return Err(Error::msg(match self.target {
+                Some(target) => format!("refusing to modify disk {number}: only disk {target} was selected for this run"),
+                None => format!("refusing to modify disk {number}: no disk was selected for this run"),
+            }));
+        }
+        let disk = read_one(number)?;
+        if disk.is_system {
+            return Err(Error::msg(format!(
+                "refusing to modify disk {number} ({}): it holds the running Windows installation",
+                disk.friendly_name
+            )));
+        }
+        Ok(disk)
+    }
+}
+
+/// One disk, read afresh.
+fn read_one(number: u32) -> Result<Disk> {
+    read_disk(number, &volumes(), windows_drive_letter()).ok_or_else(|| Error::msg(format!("there is no disk {number}")))
 }
 
 impl Storage for WinStorage {
     fn can_modify(&self) -> bool {
-        false
+        self.target.is_some()
     }
 
     fn disks(&mut self) -> Result<Vec<Disk>> {
         Ok(list_disks())
     }
 
-    fn create_partition(&mut self, _: u32, _: GptType, _: &str, _: Option<ByteSize>) -> Result<Partition> {
-        unsupported("creating a partition")
+    fn create_partition(&mut self, disk: u32, ty: GptType, name: &str, size: Option<ByteSize>) -> Result<Partition> {
+        modify::create_partition(&self.writable(disk)?, ty, name, size)
     }
 
-    fn remove_partition(&mut self, _: u32, _: u32) -> Result<()> {
-        unsupported("removing a partition")
+    fn remove_partition(&mut self, disk: u32, partition: u32) -> Result<()> {
+        modify::remove_partition(&self.writable(disk)?, partition)
     }
 
-    fn set_partition_type(&mut self, _: u32, _: u32, _: GptType) -> Result<()> {
-        unsupported("changing a partition type")
+    fn set_partition_type(&mut self, disk: u32, partition: u32, ty: GptType) -> Result<()> {
+        modify::set_partition_type(&self.writable(disk)?, partition, ty)
     }
 
-    fn resize_partition(&mut self, _: u32, _: u32, _: ByteSize) -> Result<()> {
-        unsupported("resizing a partition")
+    fn resize_partition(&mut self, disk: u32, partition: u32, size: ByteSize) -> Result<()> {
+        modify::resize_partition(&self.writable(disk)?, partition, size)
     }
 
-    fn format(&mut self, _: u32, _: u32, _: FileSystem, _: &str) -> Result<()> {
-        unsupported("formatting a volume")
+    fn format(&mut self, disk: u32, partition: u32, file_system: FileSystem, label: &str) -> Result<()> {
+        modify::format(&self.writable(disk)?, partition, file_system, label)
     }
 
-    fn assign_letter(&mut self, _: u32, _: u32) -> Result<char> {
-        unsupported("assigning a drive letter")
+    fn assign_letter(&mut self, disk: u32, partition: u32) -> Result<char> {
+        modify::assign_letter(&self.writable(disk)?, partition)
     }
 
-    fn remove_letter(&mut self, _: u32, _: u32) -> Result<()> {
-        unsupported("removing a drive letter")
+    fn remove_letter(&mut self, disk: u32, partition: u32) -> Result<()> {
+        modify::remove_letter(&self.writable(disk)?, partition)
     }
 
-    fn clear(&mut self, _: u32, _: PartitionStyle) -> Result<()> {
-        unsupported("clearing a disk")
+    fn clear(&mut self, disk: u32, style: PartitionStyle) -> Result<()> {
+        modify::clear(&self.writable(disk)?, style)
     }
 
-    fn apply_rpi3_gpt_hack(&mut self, _: u32) -> Result<()> {
-        unsupported("applying the Raspberry Pi 3 GPT change")
+    fn apply_rpi3_gpt_hack(&mut self, disk: u32) -> Result<()> {
+        modify::apply_rpi3_gpt_hack(&self.writable(disk)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_system_disk_is_found_and_marked() {
+        let disks = list_disks();
+        let system: Vec<&Disk> = disks.iter().filter(|disk| disk.is_system).collect();
+        assert_eq!(system.len(), 1, "exactly one disk holds the running Windows: {disks:#?}");
+        assert!(system[0].size.0 > 0 && system[0].sector_size >= 512);
+        assert!(system[0].partitions.iter().any(|partition| partition.root().is_some()), "its Windows volume has a drive letter");
+    }
+
+    /// These only ask whether a disk may be changed; nothing is changed.
+    #[test]
+    fn only_the_selected_disk_may_be_changed_and_never_the_system_disk() {
+        let system = list_disks().into_iter().find(|disk| disk.is_system).expect("a system disk").number;
+        let refusal = |storage: WinStorage, disk: u32| storage.writable(disk).unwrap_err().to_string();
+
+        assert!(refusal(WinStorage::read_only(), system).contains("no disk was selected"));
+        assert!(refusal(WinStorage::for_disk(system + 1), system).contains(&format!("only disk {} was selected", system + 1)));
+        assert!(refusal(WinStorage::for_disk(system), system).contains("holds the running Windows"));
+        assert!(refusal(WinStorage::for_disk(4000), 4000).contains("there is no disk 4000"));
+        assert!(!WinStorage::read_only().can_modify() && WinStorage::for_disk(1).can_modify());
     }
 }

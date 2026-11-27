@@ -31,12 +31,15 @@ pub trait Catalog {
     fn arity(&self, name: &str) -> Option<Arity>;
 }
 
-pub fn check(script: &Script, requirements: &[Requirement], catalog: &dyn Catalog) -> Vec<Diagnostic> {
+/// `given` names variables that are supplied from outside the script, in
+/// addition to the ones its requirements provide.
+pub fn check(script: &Script, requirements: &[Requirement], given: &[String], catalog: &dyn Catalog) -> Vec<Diagnostic> {
     let mut checker = Checker { script, catalog, diagnostics: Vec::new(), defined: BTreeSet::new(), called: BTreeSet::new() };
 
     for requirement in requirements {
         checker.defined.extend(requirement.variables());
     }
+    checker.defined.extend(given.iter().cloned());
     for procedure in &script.procedures {
         collect_assignments(&procedure.body, &mut checker.defined);
     }
@@ -183,7 +186,7 @@ mod tests {
     fn messages(source: &str) -> Vec<String> {
         let script = parser::parse(source).unwrap();
         let requirements = requirements::parse(source).unwrap();
-        check(&script, &requirements, &Fixed)
+        check(&script, &requirements, &["Preset".to_string()], &Fixed)
             .into_iter()
             .map(|d| format!("{:?} {}:{} {}", d.severity, d.pos.line, d.pos.col, d.message))
             .collect()
@@ -194,7 +197,7 @@ mod tests {
         let source = "// Requires Disk \"Disk\" As \"x\"\n\
             // Requires WimFile \"WimFile\" As \"x\"\n\
             Main { Prepare(); Unzip(WimFilePath, \"{packages}\\{Disk}\"); }\n\
-            Prepare { packages = \"Packages\"; if (true) { other = WimFileIndex; } }";
+            Prepare { packages = \"Packages\"; if (true) { other = WimFileIndex; } Fail(Preset); }";
         assert_eq!(messages(source), Vec::<String>::new());
     }
 

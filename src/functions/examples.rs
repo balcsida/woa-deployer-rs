@@ -23,7 +23,7 @@ fn settings(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 fn run(source: &str, mode: Mode, base: &Path, disk: Disk, values: &[(&str, &str)]) -> (Harness, crate::error::Result<()>) {
     let script = parser::parse(source).unwrap();
     let required = requirements::parse(source).unwrap();
-    assert_eq!(check(&script, &required, &Builtins), [], "the example must pass the checker");
+    assert_eq!(check(&script, &required, &[], &Builtins), [], "the example must pass the checker");
     let (variables, _) = requirements::resolve(&required, &settings(values)).unwrap();
 
     let releases = format!(

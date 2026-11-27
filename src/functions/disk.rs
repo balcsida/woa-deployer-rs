@@ -100,6 +100,7 @@ pub(super) fn format(ctx: &mut Context, args: &Args) -> Result<Value> {
     let (descriptor, disk, partition) = locate(ctx, args, 0)?;
     let file_system = FileSystem::from_code(&args.string(1)?)?;
     let label = args.optional_string(2)?.unwrap_or_default();
+    file_system.check_label(&label)?;
     let partition = partition.ok_or_else(|| missing(&descriptor))?;
     ctx.writable_disk(disk.number)?;
     ensure_mounted(ctx, disk.number, &partition)?;
@@ -293,11 +294,24 @@ mod tests {
         call(&mut h, "SetPartitionLayout", &[Value::Int(5), s("GPT")]).unwrap();
         let system = call(&mut h, "CreateGptPartition", &[Value::Int(5), s("Basic"), s("SYSTEM"), s("100MB")]).unwrap();
         call(&mut h, "CreateGptPartition", &[Value::Int(5), s("Basic"), s("Windows")]).unwrap();
+        // The firmware change copies from the FAT boot sector, so there has to be one first.
+        let early = call(&mut h, "ApplyRpi3GptHack", &[Value::Int(5)]).unwrap_err().to_string();
+        assert!(early.contains("no FAT partition"), "{early}");
+        call(&mut h, "Format", &[system.clone(), s("Fat32"), s("SYSTEM")]).unwrap();
         call(&mut h, "ApplyRpi3GptHack", &[Value::Int(5)]).unwrap();
         call(&mut h, "SetGptType", &[system, s("Esp")]).unwrap();
         let log = steps(&h);
         assert_eq!(log[0], "erase disk 5 (Simulated blank disk, 32 GB, 0 partition(s)) and create an empty GPT partition table");
-        assert_eq!(log[4], "set the type of partition 2 'SYSTEM' of disk 5 to Esp");
+        assert_eq!(
+            log[3..],
+            [
+                "mount partition 2 'SYSTEM' of disk 5 on D:",
+                "format partition 2 'SYSTEM' of disk 5 as FAT32 with label 'SYSTEM'",
+                "adjust the partition table of disk 5 so the Raspberry Pi 3 firmware can boot from it",
+                "set the type of partition 2 'SYSTEM' of disk 5 to Esp",
+            ]
+        );
+        assert!(call(&mut h, "Format", &[s("Disk=5, Name='SYSTEM'"), s("Fat32"), s("FAR TOO LONG A LABEL")]).is_err());
         assert!(call(&mut h, "SetPartitionLayout", &[Value::Int(5), s("RAW")]).is_err());
         assert!(call(&mut h, "CreateGptPartition", &[Value::Int(5), s("Swap")]).is_err());
     }

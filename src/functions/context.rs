@@ -48,6 +48,7 @@ pub enum Tool {
     BcdEdit,
     BcdBoot,
     Dism,
+    DiskPart,
 }
 
 impl Tool {
@@ -56,6 +57,7 @@ impl Tool {
             Tool::BcdEdit => "bcdedit.exe",
             Tool::BcdBoot => "bcdboot.exe",
             Tool::Dism => "dism.exe",
+            Tool::DiskPart => "diskpart.exe",
         }
     }
 
