@@ -1,0 +1,14 @@
+{
+ "response": {
+  "apiVersion": "stand-in",
+  "editionList": [
+   "CORE",
+   "PROFESSIONAL"
+  ],
+  "editionFancyNames": {
+   "CORE": "Windows Home",
+   "PROFESSIONAL": "Windows Pro"
+  }
+ },
+ "jsonApiVersion": "0.2.3"
+}

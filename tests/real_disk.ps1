@@ -8,7 +8,8 @@ Creates an 8 GB expandable VHDX, attaches it, and runs against it:
   1. the ignored test in tests\real_disk.rs (the storage operations one by one);
   2. tests\scripts\virtual-disk\Main.txt through the command line tool, for
      real, with a tiny image and a throwaway boot store;
-  3. an independent look at the result with the Windows storage cmdlets.
+  3. the same script once more through the window, pressing its buttons;
+  4. an independent look at the result with the Windows storage cmdlets.
 
 The virtual disk is detached and deleted at the end, whatever happens. No
 other disk is touched: the disk is identified by the file that backs it, and
@@ -29,12 +30,14 @@ param(
     [string]$Repo = (Split-Path -Parent $PSScriptRoot),
     [string]$TestExe,
     [string]$Cli,
+    [string]$Gui,
     [string]$Work = (Join-Path $env:TEMP 'woa-deployer-vhd-test'),
     [string]$Log
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $Cli) { $Cli = Join-Path $Repo 'target\debug\woa-deployer.exe' }
+if (-not $Gui) { $Gui = Join-Path $Repo 'target\debug\woa-deployer-gui.exe' }
 if (-not $TestExe) {
     # Cargo has kept test programs in different places over time; take the newest.
     $TestExe = Get-ChildItem (Join-Path $Repo 'target\debug') -Recurse -Filter 'real_disk-*.exe' -ErrorAction SilentlyContinue |
@@ -81,7 +84,7 @@ try {
     if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'This script needs an elevated prompt.'
     }
-    foreach ($needed in $TestExe, $Cli) {
+    foreach ($needed in $TestExe, $Cli, $Gui) {
         if (-not $needed -or -not (Test-Path $needed)) { throw "Not built yet: $needed. Run 'cargo build' and 'cargo test --no-run' first." }
     }
 
@@ -133,8 +136,32 @@ try {
     $arguments = @('run', "`"$script`"", '--execute', '--yes', '--set', "Disk=$number", '--set', "`"WimFile=$wim`"", '--set', "`"Store=$store`"")
     if ((Invoke-Logged $Cli $arguments) -ne 0) { $failures += 'script run' }
 
-    # --- 3. what Windows itself says about the result -----------------------------------
-    Say "`n===== 3. independent check ====="
+    # --- 3. the same script, through the window ---------------------------------------
+    # The window is started the way it restarts itself to deploy, and is then
+    # worked like a user would: read the confirmation, press Deploy, wait.
+    Say "`n===== 3. the same script through the window ====="
+    . (Join-Path $PSScriptRoot 'window-driver.ps1')
+    Remove-Item "$store*" -Force -ErrorAction SilentlyContinue
+    if ((Invoke-Logged "$env:SystemRoot\System32\bcdedit.exe" @('/createstore', "`"$store`"")) -ne 0) { throw 'Could not make the test boot store.' }
+    $window = Start-Process -FilePath $Gui -PassThru -ArgumentList "--script `"$script`" --set Disk=$number --set `"WimFile=$wim`" --set `"Store=$store`" --deploy"
+    try {
+        $main = (Wait-Window $window.Id 'WoaDeployerMain').Handle
+        $question = Wait-Window $window.Id '#32770' 60
+        $asked = Get-DialogText $question.Handle
+        Say "    it asks: $($asked -replace '\s*\r?\n\s*', ' | ')"
+        # Only ever agree to the virtual disk.
+        if ($asked -notlike "*Deploy to disk $number`?*" -or $asked -notlike '*Virtual Disk*') { throw 'The window asked about something other than the virtual disk.' }
+        Invoke-DialogButton $question.Handle 100
+        $shown = Wait-Text $main 108 '(?m)^(Finished: |Cancelled|error: )' 600
+        foreach ($line in ($shown -split "`r?`n")) { if ($line.Trim()) { Say "    $line" } }
+        if ($shown -notmatch '(?m)^Finished: \d+ steps, 1 warning\.') { $failures += 'script run through the window' }
+        $announced = Wait-Window $window.Id '#32770' 15
+        Invoke-DialogButton $announced.Handle 1
+    }
+    finally { Stop-Program $window }
+
+    # --- 4. what Windows itself says about the result -----------------------------------
+    Say "`n===== 4. independent check ====="
     Say (Get-Partition -DiskNumber $number | Format-Table PartitionNumber, Offset, Size, Type, GptType, DriveLetter -AutoSize | Out-String -Width 200)
     Say (Get-Partition -DiskNumber $number | Get-Volume | Format-Table FileSystemLabel, FileSystem, Size, DriveLetter -AutoSize | Out-String -Width 200)
     $partitions = @(Get-Partition -DiskNumber $number)

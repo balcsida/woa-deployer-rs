@@ -8,15 +8,14 @@ use std::rc::Rc;
 
 use crate::error::Error;
 use crate::feed;
-use crate::functions::{self, Builtins, Context, DISK_CHANGING, ELEVATED, Mode, Reporter, Runner};
+use crate::functions::{self, Reporter};
+use crate::images::{self, Layout, catalog_endpoint};
+use crate::isos;
 use crate::net::{Net, WinHttp};
-use crate::platform::{SystemShell, is_elevated};
-use crate::script::check::{self, Severity};
-use crate::script::requirements::{self, Kind};
-use crate::script::{Source, interp, parser};
-use crate::storage::sim::SimStorage;
-use crate::storage::windows::{WinStorage, drive_letters, list_disks};
-use crate::storage::{Disk, PartitionStyle, Storage, type_name};
+use crate::script::check::Severity;
+use crate::session::{self, Loaded, Request, describe_disk};
+use crate::storage::windows::list_disks;
+use crate::storage::{PartitionStyle, type_name};
 
 const USAGE: &str = "\
 woa-deployer: deploy Windows on ARM to supported devices
@@ -35,6 +34,22 @@ Usage:
                                                  Download the deployment feed
   woa-deployer feed list [--feed DIR]            List devices in the feed
   woa-deployer disks                             List disks and their partitions
+  woa-deployer images <file.wim>                 List the images in a Windows image file
+  woa-deployer image builds [search]             List builds of Windows that can be fetched
+  woa-deployer image choices <id> [language]     List the languages of a build, or the
+                                                 editions it has in one language
+  woa-deployer image fetch <id> --language L --edition E [--to DIR]
+                                                 Download a build from Microsoft and make
+                                                 an image file of it
+      --updates            Also download the updates released since (not applied yet)
+      --fast               Write the image uncompressed: quicker, more than twice the size
+  woa-deployer image assemble <folder> [--to DIR] [--fast]
+                                                 Make an image file of a build already downloaded
+  woa-deployer image isos                        List ready-made disc images (.iso) of Windows
+  woa-deployer image iso <release> [--language L] [--to DIR]
+                                                 Get one of them and take the Windows image out
+  woa-deployer image unpack <file.iso> [--to DIR]
+                                                 Take the Windows image out of a disc image you have
   woa-deployer functions                         List the functions scripts can call
 
 A dry run reads your disks but never changes them.";
@@ -47,6 +62,12 @@ struct Failure {
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
+        Failure { usage: false, message: error.to_string() }
+    }
+}
+
+impl From<uup::Error> for Failure {
+    fn from(error: uup::Error) -> Self {
         Failure { usage: false, message: error.to_string() }
     }
 }
@@ -69,6 +90,8 @@ pub fn main(args: Vec<String>) -> ExitCode {
             "check" => check_command(rest),
             "feed" => feed_command(rest),
             "disks" => disks_command(rest),
+            "images" => images_command(rest),
+            "image" => image_command(rest),
             "functions" => functions_command(rest),
             "help" | "--help" | "-h" | "/?" => {
                 println!("{USAGE}");
@@ -269,58 +292,6 @@ fn resolve_script(target: &str, feed_dir: &Path) -> Result<PathBuf, Failure> {
     Ok(feed_dir.join(&deployment.script))
 }
 
-fn describe_disk(disk: &Disk) -> String {
-    let mut tags = vec![disk.style.name().to_string()];
-    if disk.removable {
-        tags.push("removable".into());
-    }
-    if disk.is_system {
-        tags.push("holds the running Windows".into());
-    }
-    format!("disk {} ({}, {}, {})", disk.number, disk.friendly_name, disk.size, tags.join(", "))
-}
-
-/// Says nothing: used while rehearsing.
-struct Quiet;
-
-impl Reporter for Quiet {
-    fn echo(&mut self, _: &str) {}
-    fn step(&mut self, _: &str) {}
-    fn warn(&mut self, _: &str) {}
-    fn progress(&mut self, _: Option<f64>) {}
-    fn document(&mut self, _: &str, _: &str) {}
-}
-
-/// A network that must not be reached: rehearsals are offline.
-struct NoNetwork;
-
-impl Net for NoNetwork {
-    fn get(&mut self, url: &str) -> Result<Vec<u8>, Error> {
-        Err(Error::msg(format!("{url} was requested during an offline rehearsal")))
-    }
-
-    fn download(&mut self, url: &str, _: &Path, _: crate::net::Progress) -> Result<(), Error> {
-        Err(Error::msg(format!("{url} was requested during an offline rehearsal")))
-    }
-}
-
-/// Run the script against a copy of the current disk layout, offline and
-/// without starting any tool, so that a script which is bound to fail (no
-/// such partition, not enough space, the wrong disk) fails before anything
-/// real has been done.
-fn rehearse(script: &crate::script::ast::Script, variables: &interp::Variables, base_dir: &Path) -> Result<(), Error> {
-    let mut ctx = Context::new(
-        Mode::DryRun,
-        false,
-        base_dir.to_path_buf(),
-        Box::new(Quiet),
-        Box::new(SimStorage::new(list_disks(), drive_letters())),
-        Box::new(SystemShell),
-        Box::new(NoNetwork),
-    );
-    interp::run(script, variables.clone(), &mut Runner { ctx: &mut ctx }).map(|_| ())
-}
-
 fn run(args: &[String]) -> Outcome {
     let options = Options::parse(args, &["--execute", "--offline", "--yes"], &["--feed", "--simulate"])?;
     let [target] = options.positional.as_slice() else {
@@ -332,83 +303,29 @@ fn run(args: &[String]) -> Outcome {
     }
 
     let script_path = resolve_script(target, &options.feed_dir())?;
-    let source = Source::load(&script_path)?;
-    let script = parser::parse(&source.text).map_err(|e| failed(source.describe(&e)))?;
-    let required = requirements::parse(&source.text).map_err(|e| failed(source.describe(&e)))?;
+    let loaded = Loaded::open(&script_path)?;
 
     // Names given with --set count as defined, so a script can take extra inputs.
     let given: Vec<String> = options.settings.iter().map(|(name, _)| name.clone()).collect();
-    let diagnostics = check::check(&script, &required, &given, &Builtins);
+    let diagnostics = loaded.diagnostics(&given);
     for diagnostic in &diagnostics {
         let kind = if diagnostic.severity == Severity::Error { "error" } else { "warning" };
-        eprintln!("{}: {kind}: {}", source.locate(diagnostic.pos), diagnostic.message);
+        eprintln!("{}: {kind}: {}", loaded.source.locate(diagnostic.pos), diagnostic.message);
     }
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(failed("the script has errors and was not run"));
     }
 
-    let (variables, notes) = requirements::resolve(&required, &options.settings)?;
-    let target_disk = required
-        .iter()
-        .find(|requirement| requirement.kind == Kind::Disk)
-        .and_then(|requirement| variables.get(&requirement.key))
-        .and_then(|value| value.to_int().ok())
-        .and_then(|number| u32::try_from(number).ok());
-
-    let base_dir = script_path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let base_dir = std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
-
-    let storage: Box<dyn Storage> = if execute {
-        // Only the disk the script was given can be changed.
-        Box::new(target_disk.map_or_else(WinStorage::read_only, WinStorage::for_disk))
-    } else {
-        let disks = match options.value("--simulate") {
-            Some(profile) => vec![SimStorage::profile(profile, target_disk.unwrap_or(0))?],
-            None => list_disks(),
-        };
-        if let Some(number) = target_disk.filter(|number| !disks.iter().any(|disk| disk.number == *number)) {
-            return Err(failed(format!(
-                "there is no disk {number}; list the disks with 'woa-deployer disks', \
-                 or try the script on a made-up disk with --simulate phone or --simulate blank"
-            )));
-        }
-        Box::new(SimStorage::new(disks, drive_letters()))
-    };
-
-    if execute {
-        if !storage.can_modify() {
-            let blocked: Vec<&str> = script.called_names().into_iter().filter(|name| DISK_CHANGING.contains(name)).collect();
-            if !blocked.is_empty() {
-                return Err(failed(format!(
-                    "the script changes a disk ({}) but declares no '// Requires Disk', so there is no disk it may change.\n\
-                     Nothing was done.",
-                    blocked.join(", ")
-                )));
-            }
-        }
-        let privileged = script.called_names().into_iter().any(|name| DISK_CHANGING.contains(&name) || ELEVATED.contains(&name));
-        if privileged && !is_elevated() {
-            return Err(failed("this script needs administrator rights to run for real; start it from an elevated prompt"));
-        }
-        // A missing image would otherwise only be noticed after the disk has been repartitioned.
-        for requirement in required.iter().filter(|requirement| requirement.kind == Kind::WimFile) {
-            let path = variables.get(&format!("{}Path", requirement.key)).map(ToString::to_string).unwrap_or_default();
-            if !Path::new(&path).is_file() {
-                return Err(failed(format!("the image {path} does not exist. Nothing was done.")));
-            }
-        }
-        rehearse(&script, &variables, &base_dir).map_err(|error| {
-            failed(format!("{}\nThe script would fail at this point, so it was not started. Nothing was done.", source.describe(&error)))
-        })?;
-    }
+    let request =
+        Request { settings: &options.settings, execute, online: !options.flag("--offline"), simulate: options.value("--simulate") };
+    let prepared = session::prepare(&loaded, &request)?;
 
     println!("Script: {}", script_path.display());
-    for note in &notes {
+    for note in &prepared.notes {
         println!("Note:   {note}");
     }
-    let mut storage = storage;
-    if let Some(number) = target_disk {
-        println!("Target: {}", describe_disk(&storage.disk(number)?));
+    if let Some(disk) = &prepared.target {
+        println!("Target: {}", describe_disk(disk));
     }
     if execute {
         if !options.flag("--yes") {
@@ -426,25 +343,23 @@ fn run(args: &[String]) -> Outcome {
 
     let tally = Rc::new(Tally::default());
     let console = Console { tally: tally.clone(), interactive: std::io::stdout().is_terminal(), drawn: None };
-    let mut ctx = Context::new(
-        if execute { Mode::Execute } else { Mode::DryRun },
-        !options.flag("--offline"),
-        base_dir,
-        Box::new(console),
-        storage,
-        Box::new(SystemShell),
-        Box::new(WinHttp::new()?),
-    );
-
-    let result = interp::run(&script, variables, &mut Runner { ctx: &mut ctx });
-    ctx.reporter.progress(None);
+    let result = session::run(&loaded, prepared, Box::new(console));
     let summary = format!("{} step(s), {} warning(s)", tally.steps.get(), tally.warnings.get());
     match result {
-        Ok(_) if execute => println!("\nFinished: {summary}."),
-        Ok(_) => println!("\nDry run finished: {summary}. Nothing was changed."),
+        Ok(()) if execute => println!(
+            "
+Finished: {summary}."
+        ),
+        Ok(()) => println!(
+            "
+Dry run finished: {summary}. Nothing was changed."
+        ),
         Err(error) => {
             let stopped = if execute { "The script stopped" } else { "The dry run stopped" };
-            return Err(failed(format!("{}\n{stopped} after {summary}.", source.describe(&error))));
+            return Err(failed(format!(
+                "{error}
+{stopped} after {summary}."
+            )));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -484,6 +399,9 @@ fn scripts_in(path: &Path) -> Result<Vec<PathBuf>, Failure> {
 
 /// Check one script; returns the number of errors.
 fn check_script(path: &Path, given: &[String]) -> usize {
+    use crate::functions::Builtins;
+    use crate::script::{Source, check, parser, requirements};
+
     let report = |location: String, kind: &str, message: String| println!("{location}: {kind}: {message}");
     let source = match Source::load(path) {
         Ok(source) => source,
@@ -594,6 +512,282 @@ fn disks_command(args: &[String]) -> Outcome {
             );
         }
         println!("    free: {}", disk.available());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Unlike `dism /Get-ImageInfo`, this needs no administrator rights.
+fn images_command(args: &[String]) -> Outcome {
+    let options = Options::parse(args, &[], &[])?;
+    let [file] = options.positional.as_slice() else {
+        return Err(usage("images needs exactly one .wim or .esd file"));
+    };
+    for image in crate::wim::images(Path::new(file))? {
+        println!("{}", image.label());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Make an image of the files in `files` and say what came of it.
+fn assemble_image(files: &Path, destination: &Path, fast: bool) -> Outcome {
+    use uup::assemble::{Compression, Part, Step, assemble};
+    let interactive = std::io::stdout().is_terminal();
+    let mut shown = String::new();
+    let compression = if fast { Compression::None } else { Compression::Lzx };
+    let layout = Layout::new(destination);
+    let assembled = assemble(files, &layout.references(), &layout.image(), compression, &uup::Stop::new(), &mut |step| {
+        let line = match step {
+            Step::Unpacking { name, number, of } => format!("Preparing package {number} of {of}: {name}"),
+            Step::Writing { part: Part::Recovery, percent } => format!("Writing the recovery environment: {percent}%"),
+            Step::Writing { part: Part::Windows, percent } => format!("Writing the image of Windows: {percent}%"),
+        };
+        // One line that is rewritten on a console; in a log, only the lines that say something new.
+        let milestone = matches!(step, Step::Writing { percent, .. } if percent % 25 == 0);
+        if interactive {
+            print!("\r{line:<110}");
+            let _ = std::io::stdout().flush();
+        } else if line != shown && (milestone || matches!(step, Step::Unpacking { .. })) {
+            println!("{line}");
+        }
+        shown = line;
+    })?;
+    if interactive {
+        println!("\r{:<110}", "");
+    }
+    for name in &assembled.skipped {
+        println!("Left out: {name} (not a package of file contents)");
+    }
+    println!("Image:    {}", assembled.image.display());
+    for image in crate::wim::images(&assembled.image)? {
+        println!("          {}", image.label());
+    }
+    println!("Recovery: {}", assembled.recovery.display());
+    println!("\nThe image is the build as it was first released. Updates released since are not");
+    println!("in it; Windows Update installs them once Windows is running.");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The catalog's answers are kept (see [`uup::Cache`]). Say so when what was
+/// printed is not what the catalog says right now: always when it could not
+/// be asked, and for a list that grows (`growing`) also when it is merely
+/// some minutes old.
+fn say_how_old<T>(answer: &uup::Kept<T>, growing: bool) {
+    let age = uup::cache::now().saturating_sub(answer.asked);
+    match &answer.problem {
+        Some(problem) => eprintln!("warning: the catalog could not be asked ({problem}); this is what it said {}", images::ago(age)),
+        None if growing && age >= 60 => println!("(as the catalog listed them {})", images::ago(age)),
+        None => {}
+    }
+}
+
+fn image_command(args: &[String]) -> Outcome {
+    let options = Options::parse(args, &["--fast", "--updates"], &["--language", "--edition", "--to"])?;
+    let positional: Vec<&str> = options.positional.iter().map(String::as_str).collect();
+    match positional.as_slice() {
+        ["builds", search @ ..] if search.len() <= 1 => {
+            let search = search.first().copied().unwrap_or("arm64");
+            let mut net = WinHttp::new()?;
+            let mut kept = uup::Cache::open(&images::catalog_cache());
+            let listed = kept.builds(&mut uup::Catalog::at(&mut net, &catalog_endpoint()), search, images::BUILDS_ASKED_AGAIN)?;
+            let builds = &listed.value;
+            let complete: Vec<&uup::Build> = builds.iter().filter(|build| build.is_complete()).collect();
+            if complete.is_empty() {
+                return Err(failed(format!("the catalog lists no build of Windows for '{search}'")));
+            }
+            for build in complete.iter().take(25) {
+                println!("{:<12} {:<6} {}  {}", build.build, build.arch, build.id, build.title);
+            }
+            if complete.len() > 25 {
+                println!("... and {} older ones; narrow the search to see them", complete.len() - 25);
+            }
+            say_how_old(&listed, true);
+            Ok(ExitCode::SUCCESS)
+        }
+        ["choices", id] => {
+            let mut net = WinHttp::new()?;
+            let mut kept = uup::Cache::open(&images::catalog_cache());
+            let languages = kept.languages(&mut uup::Catalog::at(&mut net, &catalog_endpoint()), id)?;
+            for language in &languages.value {
+                println!("{:<12} {}", language.code, language.name);
+            }
+            say_how_old(&languages, false);
+            Ok(ExitCode::SUCCESS)
+        }
+        ["choices", id, language] => {
+            let mut net = WinHttp::new()?;
+            let mut kept = uup::Cache::open(&images::catalog_cache());
+            let editions = kept.editions(&mut uup::Catalog::at(&mut net, &catalog_endpoint()), id, language)?;
+            for edition in &editions.value {
+                println!("{:<16} {}", edition.code.to_lowercase(), edition.name);
+            }
+            say_how_old(&editions, false);
+            Ok(ExitCode::SUCCESS)
+        }
+        ["fetch", id] => {
+            let (Some(language), Some(edition)) = (options.value("--language"), options.value("--edition")) else {
+                return Err(usage("image fetch needs --language and --edition; 'image choices' lists what a build has"));
+            };
+            let destination = options
+                .value("--to")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| images::default_dir().join(images::folder_name(id, language, edition)));
+            let destination = std::path::absolute(&destination).unwrap_or(destination);
+            let files = Layout::new(&destination).files();
+            let scope = if options.flag("--updates") { uup::Scope::ImageAndUpdates } else { uup::Scope::Image };
+            println!("Folder:   {}", destination.display());
+
+            let interactive = std::io::stdout().is_terminal();
+            let mut drawn = None;
+            let mut net = WinHttp::new()?;
+            let (downloader, endpoint) = (uup::Downloader::default(), catalog_endpoint());
+            let set = uup::fetch_with(&downloader, &endpoint, &mut net, id, language, edition, scope, &files, &mut |stage| match stage {
+                uup::Stage::Asking => println!("Asking the catalog which files to get"),
+                uup::Stage::Download(uup::download::Event::Complete { file, fetched }) => {
+                    let how = if *fetched { "fetched" } else { "here already" };
+                    println!("\r  {:<92} {how}", file.name);
+                    drawn = None;
+                }
+                uup::Stage::Download(uup::download::Event::Retrying { file, reason }) => {
+                    println!("\r  {}: {reason}; trying again", file.name)
+                }
+                uup::Stage::Download(uup::download::Event::Progress { done, total, .. }) => {
+                    let percent = if *total > 0 { done * 100 / total } else { 100 };
+                    if interactive && drawn != Some(percent) {
+                        drawn = Some(percent);
+                        print!("\r  {percent:3}% of {}", crate::size::ByteSize(*total));
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+                uup::Stage::Download(uup::download::Event::Checking(_)) => {}
+            })?;
+            println!("\rBuild:    {} ({}, {}, {})", set.title, set.arch, set.language, set.edition);
+            println!("Files:    {} files, {}", set.files.len(), crate::size::ByteSize(set.total_size()));
+            assemble_image(&files, &destination, options.flag("--fast"))
+        }
+        ["assemble", folder] => {
+            let files = std::path::absolute(folder).unwrap_or_else(|_| PathBuf::from(folder));
+            let destination = match options.value("--to") {
+                Some(destination) => std::path::absolute(destination).unwrap_or_else(|_| PathBuf::from(destination)),
+                None => files.parent().map(Path::to_path_buf).ok_or_else(|| usage("image assemble needs --to DIR for this folder"))?,
+            };
+            assemble_image(&files, &destination, options.flag("--fast"))
+        }
+        ["isos"] => {
+            let mut net = WinHttp::new()?;
+            let listed = isos::list(&mut net, &images::iso_list_address(), &images::iso_list_copy(), images::BUILDS_ASKED_AGAIN)?;
+            for release in &listed.releases {
+                let how = match &release.files[0].host {
+                    isos::Host::Microsoft => "from Microsoft's server".to_string(),
+                    isos::Host::Browser(host) => format!("from {host}, with a browser"),
+                };
+                println!("{}  ({how})", release.label());
+                let languages: Vec<&str> = release.files.iter().map(|file| file.language.as_str()).collect();
+                println!("    {}", languages.join(", "));
+            }
+            let age = uup::cache::now().saturating_sub(listed.asked);
+            match &listed.problem {
+                Some(problem) => eprintln!("warning: the list could not be read ({problem}); this is the copy of {}", images::ago(age)),
+                None if age >= 60 => println!("(as listed {})", images::ago(age)),
+                None => {}
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ["iso", wanted] => {
+            let mut net = WinHttp::new()?;
+            let listed = isos::list(&mut net, &images::iso_list_address(), &images::iso_list_copy(), images::BUILDS_KEPT)?;
+            // The release by its name, in full or by a part that only one has.
+            let wanted_lower = wanted.to_lowercase();
+            let exact: Vec<&isos::Release> = listed
+                .releases
+                .iter()
+                .filter(|release| [release.name.to_lowercase(), release.label().to_lowercase()].contains(&wanted_lower))
+                .collect();
+            let partly: Vec<&isos::Release> =
+                listed.releases.iter().filter(|release| release.label().to_lowercase().contains(&wanted_lower)).collect();
+            let release = match (exact.as_slice(), partly.as_slice()) {
+                ([release], _) | ([], [release]) => *release,
+                (_, []) => return Err(failed(format!("the list has no release called '{wanted}'; 'image isos' shows what it has"))),
+                (_, several) => {
+                    let names: Vec<String> = several.iter().map(|release| release.label()).collect();
+                    return Err(failed(format!("'{wanted}' fits more than one release: {}", names.join("; "))));
+                }
+            };
+            let language = options.value("--language").unwrap_or("English");
+            let Some(file) = release.files.iter().find(|file| file.language.eq_ignore_ascii_case(language)) else {
+                let languages: Vec<&str> = release.files.iter().map(|file| file.language.as_str()).collect();
+                return Err(failed(format!("{} is not listed in '{language}'; it is in: {}", release.label(), languages.join(", "))));
+            };
+            let keep = options.value("--to").map(PathBuf::from).unwrap_or_else(images::default_dir);
+            let keep = std::path::absolute(&keep).unwrap_or(keep);
+            println!("Release:  {}, {}", release.label(), file.language);
+            if let Some(caution) = &release.caution {
+                println!("Note:     {caution}");
+            }
+            take_from_disc(&mut net, &isos::Disc::Listed(file.clone()), &keep)
+        }
+        ["unpack", file] => {
+            let file = std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file));
+            let keep = options.value("--to").map(PathBuf::from).unwrap_or_else(images::default_dir);
+            let keep = std::path::absolute(&keep).unwrap_or(keep);
+            take_from_disc(&mut WinHttp::new()?, &isos::Disc::File(file), &keep)
+        }
+        _ => Err(usage("image needs 'builds', 'choices', 'fetch', 'assemble', 'isos', 'iso' or 'unpack'")),
+    }
+}
+
+/// Get the Windows image of a disc image into its own folder under `keep`, and say what came of it.
+fn take_from_disc(net: &mut WinHttp, disc: &isos::Disc, keep: &Path) -> Outcome {
+    let folder = keep.join(isos::folder_name(&disc.name()));
+    println!("Folder:   {}", folder.display());
+    let interactive = std::io::stdout().is_terminal();
+    let mut shown = String::new();
+    let look_in = images::download_folders(keep);
+    let image = isos::obtain(net, disc, &folder, &look_in, &uup::Stop::new(), &mut |step| {
+        // Progress is one line that is rewritten on a console and left out of a log.
+        let percent = |done: u64, total: u64| (done * 100).checked_div(total).unwrap_or(0);
+        let (line, passing) = match step {
+            isos::Step::MadeEarlier(_) => ("The image was taken out of this disc image before; it is used as it is.".to_string(), false),
+            isos::Step::Downloading { done, total: Some(total) } => {
+                (format!("Downloading: {}% of {}", percent(*done, *total), crate::size::ByteSize(*total)), true)
+            }
+            isos::Step::Downloading { done, total: None } => (format!("Downloading: {}", crate::size::ByteSize(*done)), true),
+            isos::Step::NeedsBrowser { file, host, folders } => {
+                let places: Vec<String> = folders.iter().map(|folder| folder.display().to_string()).collect();
+                let line = format!(
+                    "{host} only gives files to a browser. Download {} there:\n    {}\nWaiting for it to arrive in {} (Ctrl+C to give up)",
+                    file.name,
+                    file.url,
+                    places.join(" or ")
+                );
+                (line, false)
+            }
+            isos::Step::Found(path) => (format!("Disc image: {}", path.display()), false),
+            isos::Step::Checking { done, total } => (format!("Working out its checksum: {}%", percent(*done, *total)), true),
+            isos::Step::Checksum(checksum) => (
+                format!(
+                    "SHA-256:  {checksum}\n          (nothing vouches for this file; compare this with what Microsoft publishes for it)"
+                ),
+                false,
+            ),
+            isos::Step::Taking { done, total } => (format!("Taking the Windows image out: {}%", percent(*done, *total)), true),
+        };
+        if line == shown {
+            return;
+        }
+        if passing && interactive {
+            print!("\r{line:<70}");
+            let _ = std::io::stdout().flush();
+        } else if !passing {
+            println!("{}{line}", if interactive { "\r" } else { "" });
+        }
+        shown = line;
+    })?;
+    if interactive {
+        println!("\r{:<70}", "");
+    }
+    println!("Image:    {}", image.display());
+    for listed in crate::wim::images(&image)? {
+        println!("          {}", listed.label());
     }
     Ok(ExitCode::SUCCESS)
 }

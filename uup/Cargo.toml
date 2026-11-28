@@ -1,0 +1,12 @@
+[package]
+name = "uup"
+version = "0.1.0"
+edition = "2024"
+description = "Fetches Windows images from Microsoft's update servers and assembles them, the way UUP dump does"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-link = "0.2"

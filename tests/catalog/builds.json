@@ -1,0 +1,43 @@
+{
+ "response": {
+  "apiVersion": "stand-in",
+  "builds": {
+   "0": {
+    "title": "Feature update to Windows 10, version 22H2 (19045.7850)",
+    "build": "19045.7850",
+    "arch": "arm64",
+    "created": 1794592871,
+    "uuid": "14a71780-0e53-4d34-a7a0-7a5b9eba8d63"
+   },
+   "7": {
+    "title": "Cumulative Update for Windows 10 Version 22H2 (19045.7846)",
+    "build": "19045.7846",
+    "arch": "arm64",
+    "created": 1794581781,
+    "uuid": "3bb0402e-c62d-44f2-9d59-1f01908546b5"
+   },
+   "14": {
+    "title": "Feature update to Windows 10, version 22H2 (19045.7846)",
+    "build": "19045.7846",
+    "arch": "arm64",
+    "created": 1794334589,
+    "uuid": "dd0b681a-0acf-4e5d-a628-d638a0f9f4e4"
+   },
+   "21": {
+    "title": "Feature update to Windows 10, version 22H2 (19045.7811)",
+    "build": "19045.7811",
+    "arch": "arm64",
+    "created": 1793048534,
+    "uuid": "7fddd09a-1684-48f7-85b1-8f99d2d06b52"
+   },
+   "28": {
+    "title": "Feature update to Windows 10, version 22H2 (19045.7850)",
+    "build": "19045.7850",
+    "arch": "amd64",
+    "created": 1794592971,
+    "uuid": "0f0f0f0f-1111-4222-8333-444444444444"
+   }
+  }
+ },
+ "jsonApiVersion": "0.2.3"
+}

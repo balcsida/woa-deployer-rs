@@ -1,0 +1,22 @@
+{
+ "response": {
+  "apiVersion": "stand-in",
+  "langList": [
+   "hu-hu",
+   "en-gb",
+   "en-us",
+   "de-de",
+   "fr-fr",
+   "ja-jp"
+  ],
+  "langFancyNames": {
+   "hu-hu": "Hungarian",
+   "en-gb": "English (United Kingdom)",
+   "en-us": "English (United States)",
+   "de-de": "German",
+   "fr-fr": "French (France)",
+   "ja-jp": "Japanese"
+  }
+ },
+ "jsonApiVersion": "0.2.3"
+}

@@ -109,6 +109,9 @@ pub fn decode_component(text: &str) -> String {
 
 struct Internet(*mut c_void);
 
+// SAFETY: WinHTTP handles are not tied to the thread that opened them.
+unsafe impl Send for Internet {}
+
 impl Drop for Internet {
     fn drop(&mut self) {
         // SAFETY: the handle came from a WinHttp* open call and is closed exactly once.
@@ -152,7 +155,39 @@ impl WinHttp {
         Ok(WinHttp { session: Internet(session) })
     }
 
+    /// A GET request whose answer must be a success.
     fn fetch(&self, address: &str, on_length: &mut dyn FnMut(Option<u64>), sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let url = Url::parse(address)?;
+        self.request(
+            address,
+            0,
+            &mut |status, length| {
+                if !(200..300).contains(&status) {
+                    let hint = match (status, url.host.as_str()) {
+                        (403 | 429, "api.github.com") => {
+                            " (GitHub limits anonymous API use; wait, or set the GITHUB_TOKEN environment variable)"
+                        }
+                        _ => "",
+                    };
+                    return Err(Error::msg(format!("{}{} answered HTTP {status}{hint}", url.host, url.path)));
+                }
+                on_length(length);
+                Ok(())
+            },
+            sink,
+        )
+    }
+
+    /// A GET request, from byte `from` of the content on when that is not
+    /// zero. `on_head` is given the status and the announced length before
+    /// any data, whatever the status; an error from it ends the request.
+    fn request(
+        &self,
+        address: &str,
+        from: u64,
+        on_head: &mut dyn FnMut(u32, Option<u64>) -> Result<()>,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let url = Url::parse(address)?;
         let host = wide(&url.host);
         // SAFETY: the session handle is live and `host` is NUL-terminated.
@@ -175,7 +210,11 @@ impl WinHttp {
         // SAFETY: the option value is a live u32 of the stated size. Failure only means no compression.
         unsafe { WinHttpSetOption(request.0, WINHTTP_OPTION_DECOMPRESSION, (&raw const decompression).cast(), 4) };
 
-        let headers = wide(&request_headers(&url));
+        let mut headers = request_headers(&url);
+        if from > 0 {
+            headers.push_str(&format!("Range: bytes={from}-\r\n"));
+        }
+        let headers = wide(&headers);
         // SAFETY: the request handle is live; u32::MAX tells WinHTTP the headers are NUL-terminated.
         unsafe { WinHttpAddRequestHeaders(request.0, headers.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD) };
 
@@ -204,13 +243,6 @@ impl WinHttp {
         if !got_status {
             return Err(failure("no status from", &url));
         }
-        if !(200..300).contains(&status) {
-            let hint = match (status, url.host.as_str()) {
-                (403 | 429, "api.github.com") => " (GitHub limits anonymous API use; wait, or set the GITHUB_TOKEN environment variable)",
-                _ => "",
-            };
-            return Err(Error::msg(format!("{}{} answered HTTP {status}{hint}", url.host, url.path)));
-        }
 
         let mut length = 0u64;
         let mut size = 8u32;
@@ -225,9 +257,9 @@ impl WinHttp {
                 null_mut(),
             )
         } != 0;
-        on_length(has_length.then_some(length));
+        on_head(status, has_length.then_some(length))?;
 
-        let mut buffer = vec![0u8; 64 * 1024];
+        let mut buffer = vec![0u8; 256 * 1024];
         loop {
             let mut read = 0u32;
             // SAFETY: `buffer` is writable for the length passed and `read` is a live output.
@@ -285,6 +317,40 @@ impl Net for WinHttp {
             let _ = std::fs::remove_file(destination);
         }
         result
+    }
+}
+
+/// The image fetching library reaches the network through this client, so
+/// that it uses the same proxy settings and certificates as everything else.
+impl uup::Transport for WinHttp {
+    fn get(
+        &mut self,
+        url: &str,
+        from: u64,
+        head: &mut dyn FnMut(&uup::Head) -> uup::Result<()>,
+        data: &mut dyn FnMut(&[u8]) -> uup::Result<()>,
+    ) -> uup::Result<()> {
+        // An error from the library's callbacks has to come back out as it
+        // is, through a request that only knows this crate's errors.
+        let refused = std::cell::RefCell::new(None);
+        let stop = |error: uup::Error| {
+            *refused.borrow_mut() = Some(error);
+            Error::msg("stopped by the caller")
+        };
+        let result =
+            self.request(url, from, &mut |status, length| head(&uup::Head { status: status as u16, length }).map_err(stop), &mut |piece| {
+                data(piece).map_err(stop)
+            });
+        match (refused.into_inner(), result) {
+            (Some(error), _) => Err(error),
+            (None, Err(error)) => Err(uup::Error::Network(error.to_string())),
+            (None, Ok(())) => Ok(()),
+        }
+    }
+
+    /// Another session, so that several files can be downloaded at once.
+    fn fork(&self) -> Option<Box<dyn uup::Transport + Send>> {
+        WinHttp::new().ok().map(|http| Box::new(http) as Box<dyn uup::Transport + Send>)
     }
 }
 

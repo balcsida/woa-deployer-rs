@@ -90,6 +90,7 @@ pub(super) fn apply_windows_image(ctx: &mut Context, args: &Args) -> Result<Valu
     let (program, dry) = (Tool::Dism.path(), ctx.dry());
     ctx.reporter.step(&format!("dism.exe {arguments}"));
     if dry {
+        add_recovery(ctx, &image, &target);
         return Ok(Value::Unit);
     }
     // Run through the shell directly, not `ctx.tool`, so progress can reach the reporter.
@@ -103,7 +104,37 @@ pub(super) fn apply_windows_image(ctx: &mut Context, args: &Args) -> Result<Valu
     if output.code != 0 {
         return Err(Error::msg(format!("DISM could not apply the image (code {}): {}", output.code, last_line(&output))));
     }
+    add_recovery(ctx, &image, &target);
     Ok(Value::Unit)
+}
+
+/// Where Windows keeps its recovery environment.
+const RECOVERY: &str = r"Windows\System32\Recovery\Winre.wim";
+
+/// An image from Microsoft's installation media has the recovery environment
+/// inside. An image this tool made from a downloaded build does not: there
+/// it is a file, `winre.wim`, beside the image. Put it where Windows looks
+/// for it, unless the image brought its own.
+///
+/// Windows runs without it, so failing here is worth a warning and no more.
+fn add_recovery(ctx: &mut Context, image: &Path, target: &Path) {
+    let beside = image.with_file_name("winre.wim");
+    let place = target.join(RECOVERY);
+    if !beside.is_file() || beside == image {
+        return;
+    }
+    if ctx.dry() {
+        ctx.reporter.step(&format!("copy {} to {} unless the image has its own", beside.display(), place.display()));
+        return;
+    }
+    if place.is_file() {
+        return;
+    }
+    ctx.reporter.step(&format!("copy {} to {}", beside.display(), place.display()));
+    let copied = place.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(&beside, &place));
+    if let Err(error) = copied {
+        ctx.reporter.warn(&format!("the recovery environment could not be added: {error}"));
+    }
 }
 
 pub(super) fn inject_drivers(ctx: &mut Context, args: &Args) -> Result<Value> {
@@ -209,6 +240,49 @@ mod tests {
             ]
         );
         assert!(call(&mut h, "ApplyWindowsImage", &[s("x.wim"), Value::Int(0), s("E:")]).is_err());
+    }
+
+    #[test]
+    fn a_recovery_environment_beside_the_image_is_put_in_place() {
+        let dir = std::env::temp_dir().join(format!("woa-deployer-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (images, target) = (dir.join("images"), dir.join("target"));
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let image = images.join("install.wim");
+        std::fs::write(&image, "an image").unwrap();
+        let arguments = [s(&image.display().to_string()), Value::Int(1), s(&target.display().to_string())];
+        let place = target.join(RECOVERY);
+
+        // Nothing beside the image: nothing more is done.
+        let mut h = executing(vec![]);
+        call(&mut h, "ApplyWindowsImage", &arguments).unwrap();
+        assert!(!place.exists());
+        assert_eq!(h.lines().iter().filter(|line| line.starts_with("step: ")).count(), 1);
+
+        std::fs::write(images.join("winre.wim"), "recovery").unwrap();
+        let mut dry = harness(Mode::DryRun, &dir, vec![], vec![], vec![]);
+        call(&mut dry, "ApplyWindowsImage", &arguments).unwrap();
+        assert!(dry.lines()[1].starts_with("step: copy ") && dry.lines()[1].ends_with("unless the image has its own"), "{:?}", dry.lines());
+        assert!(!place.exists(), "a dry run copies nothing");
+
+        let mut h = executing(vec![]);
+        call(&mut h, "ApplyWindowsImage", &arguments).unwrap();
+        assert_eq!(std::fs::read_to_string(&place).unwrap(), "recovery");
+
+        // An image that brought its own keeps it.
+        std::fs::write(&place, "the image's own").unwrap();
+        let mut h = executing(vec![]);
+        call(&mut h, "ApplyWindowsImage", &arguments).unwrap();
+        assert_eq!(std::fs::read_to_string(&place).unwrap(), "the image's own");
+        assert_eq!(h.lines().iter().filter(|line| line.starts_with("step: ")).count(), 1);
+
+        // When applying fails, nothing is added.
+        std::fs::remove_file(&place).unwrap();
+        let mut failing = executing(vec![("/Apply-Image", 5, "Error: 5\r\nAccess is denied.\r\n")]);
+        assert!(call(&mut failing, "ApplyWindowsImage", &arguments).is_err());
+        assert!(!place.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
